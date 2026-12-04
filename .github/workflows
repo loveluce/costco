@@ -1,0 +1,124 @@
+          function household(url,transport=fetch) {
+            if(!/^https:\/\/script\.google\.com\/macros\/s\/[a-zA-Z0-9_-]+\/exec\/?$/.test(url||''))
+              throw Error('GitHub Actions Secret HND_SHEET_URL에 기존 Apps Script /exec 주소를 등록하세요.');
+            const token=key();
+            async function get(params){
+              const callback='hnReply_'+key().slice(0,32);
+              const link=new URL(url); for(const [k,v] of Object.entries({...params,callback})) link.searchParams.set(k,v);
+              const r=await transport(link,{signal:AbortSignal.timeout(30000)});
+              const raw=(await r.text()).trim(), pre=callback+'(';
+              if(!r.ok||!raw.startsWith(pre)||!raw.endsWith(');')) throw Error('기존 가족 가격표 웹 앱의 응답을 확인할 수 없습니다.');
+              return JSON.parse(raw.slice(pre.length,-2));
+            }
+            async function call(action,fields={}) {
+              const ticket=key();
+              try {await transport(url,{method:'POST',redirect:'manual',headers:{'Content-Type':'text/plain;charset=UTF-8'},
+                body:JSON.stringify({action,ticket,token,...fields}),signal:AbortSignal.timeout(35000)});}
+              catch { /* A dropped POST reply can follow a successfully committed operation. */ }
+              for(let i=0;i<4;i++){
+                if(i) await sleep(i*400);
+                const reply=await get({ticket});
+                if(reply.pending) continue;
+                if(reply.ok) return reply.data;
+                const err=Error(reply.code==='CONFLICT'?'기록이 다른 기기에서 변경됐습니다.':action==='login'?'한눈단가 로그인에 실패했습니다. 가족 비밀번호를 확인하세요.':'공동 기록 요청을 완료하지 못했습니다.');
+                err.code=reply.code; throw err;
+              }
+              throw Error('공동 가격표에서 완료 응답을 받지 못했습니다.');
+            }
+            return {call,login:async (password)=>{
+              if(!password) throw Error('GitHub Actions Secret HND_FAMILY_PASSWORD에 한눈단가 가족 비밀번호를 등록하세요.');
+              const service=await get({auth:'household-v2'});
+              if(service.service!=='household-v2'||!service.loginRequired) throw Error('한눈단가 공동 가격표 주소를 확인하세요.');
+              await call('login',{password,remember:false});
+            }};
+          }
+          const fingerprint=row=>hash(row.id+'|'+row.version);
+          async function syncOffers(api,read,seen,opts={}) {
+            const day=opts.day || today(), limit=opts.limit || 12;
+            let scanned=0,saved=0,blocked=0,unknown=0,conflicts=0,errors=0,more=false,before=null;
+            const cursors=new Set(), hostsBlocked=new Set();
+            do {
+              const batch=await api.call('listOffers',{before});
+              if(!Array.isArray(batch?.rows)) throw Error('온라인 가격 저장 기능이 있는 Apps Script를 연결하세요.');
+              for(const row of batch.rows) {
+                if(day!==today() && !opts.day) break;
+                if(row.day!==day || !row.url || !['price','pieces','shipping'].some(k=>row[k]==null)) continue;
+                const target=identify(row.url); if(!target || target.merchant!==row.market) continue;
+                const stamp=fingerprint(row);
+                if(seen.has(stamp) || hostsBlocked.has(target.merchant)) continue;
+                if(scanned>=limit){more=true;break;}
+                scanned++;
+                const option=String(row.title||'').match(/^옵션\s*[:：]\s*(.{1,150})$/u)?.[1]?.trim()||'';
+                let quote;
+                try {quote=await read(row.url,option);} catch {errors++; continue;}
+                if(quote.status==='blocked'){hostsBlocked.add(target.merchant);seen.add(stamp);blocked++;continue;}
+                if(quote.status!=='ok'||!sameOffer(target,identify(quote.url))||
+                   option && norm(option)!==norm(quote.option) || !Number.isSafeInteger(quote.price) || quote.price<=0) {
+                  seen.add(stamp);unknown++;continue;
+                }
+                const fields=['price','pieces','shipping'];
+                if(fields.some(k=>row[k]!=null&&quote[k]!=null&&row[k]!==quote[k])){seen.add(stamp);conflicts++;continue;}
+                const changed=fields.filter(k=>row[k]==null && quote[k]!=null);
+                if(!changed.length){seen.add(stamp);continue;}
+                if(!opts.day && today()!==day){more=true;break;}
+                const patch={...row,op:randomUUID()};
+                if(!patch.title||option) patch.title=quote.title;
+                for(const k of changed) patch[k]=quote[k];
+                try {
+                  const stored=await api.call('saveOffer',{row:patch,version:row.version});
+                  if(stored?.id!==row.id||!changed.every(k=>stored[k]===patch[k]))throw Error('저장 응답 불일치');
+                  seen.add(stamp);seen.add(fingerprint(stored));saved++;
+                } catch(err){if(err.code==='CONFLICT') conflicts++;else errors++;}
+              }
+              before=batch.next;
+              if(before!=null&&cursors.has(before))throw Error('공동 기록의 다음 페이지를 읽지 못했습니다.');
+              cursors.add(before);
+            } while(before!=null&&!more);
+            return {scanned,saved,blocked,unknown,conflicts,errors,more};
+          }
+          function summary(s) {
+            console.log(s);
+            if(process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY,s+'\n');
+          }
+          async function main() {
+            const mode=process.env.HND_MODE||'naver-test';
+            if(mode!=='sheet'&&!Object.hasOwn(examples,mode)) throw Error('실행 모드를 확인하세요.');
+            let browser,api,logged=false;
+            try {
+              if(mode!=='sheet') {
+                browser=await startBrowser();
+                const {url,option}=examples[mode];
+                const q=await browser.read(url,option);
+                const statuses={blocked:'상품 페이지가 접근을 거부했습니다.',identity:'요청한 상품·옵션 번호를 확인하지 못했습니다.',option:'요청한 옵션 또는 판매가를 확인하지 못했습니다.',unavailable:'상품 상세·판매가가 표시되지 않았습니다.',unsupported:'지원하는 상품 주소를 확인하지 못했습니다.'};
+                if(q.status!=='ok'){summary('**조회 불가** · '+(statuses[q.status]||'응답을 확인하지 못했습니다.'));return;}
+                const unit=q.pieces && q.shipping!=null ? ((q.price+q.shipping)/q.pieces).toLocaleString('ko-KR',{maximumFractionDigits:2})+'원':'미확인';
+                summary('**조회 성공** · '+(mode==='naver-test'?'네이버 표준형':'쿠팡 지정 옵션')+' · 판매가 '+q.price.toLocaleString('ko-KR')+'원 · 수량 '+(q.pieces??'미확인')+' · 배송비 '+(q.shipping==null?'미확인':q.shipping+'원')+' · 단가 '+unit);
+                return;
+              }
+              api=household(process.env.HND_SHEET_URL);
+              await api.login(process.env.HND_FAMILY_PASSWORD); logged=true;
+              const path='.hnd-price-checked/records';
+              mkdirSync('.hnd-price-checked',{recursive:true});
+              const oldText=existsSync(path)?readFileSync(path,'utf8'):'';
+              const previous=oldText.split('\n').filter(k=>/^[a-f0-9]{64}$/.test(k));
+              const seen=new Set(process.env.HND_RETRY==='true'?[]:previous);
+              try {
+                const stats=await syncOffers(api,async(url,option)=>{browser ||= await startBrowser();return await browser.read(url,option);},seen);
+                summary('조회 '+stats.scanned+'건 · 시트 저장 '+stats.saved+'건 · 접근 거부 '+stats.blocked+'건 · 옵션/가격 미확인 '+stats.unknown+'건 · 값 충돌 '+stats.conflicts+'건 · 연결 오류 '+stats.errors+'건'+(stats.more?' · 대기 기록이 더 있습니다.':''));
+                if(stats.errors) process.exitCode=1;
+              } finally {
+                const next=[...new Set([...previous,...seen])].slice(-4000).join('\n');
+                writeFileSync(path,next);
+                if(process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT,'checked_changed='+(oldText!==next)+'\n');
+              }
+            } finally {try {if(browser) await browser.close();} finally {if(logged) await api.call('logout').catch(()=>{});}}
+          }
+
+          try { await main(); } catch (error) { console.error(error.message); process.exitCode=1; }
+          HND_PRICE_JOB
+      - name: 다음 실행을 위해 조회 상태 보관
+        if: always() && steps.prices.outputs.checked_changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .hnd-price-checked
+          key: hnd-price-attempts-v1-${{ github.run_id }}-${{ github.run_attempt }}
