@@ -1,0 +1,85 @@
+.hh .hh-trend-panel {
+  min-width: 0;
+}
+.hh .hh-trend-switch {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 3px;
+  margin: 0 0 10px;
+  border-radius: 8px;
+  background: #f2f0f7;
+}
+.hh .hh-trend-switch button {
+  border: 0;
+  border-radius: 5px;
+  color: var(--h-muted);
+  background: transparent;
+  padding: 6px 13px;
+  min-height: 36px;
+  font: inherit;
+  font-weight: 600;
+  font-size: 14px;
+  cursor: pointer;
+}
+.hh .hh-trend-switch button[aria-pressed="true"] {
+  background: var(--deep);
+  color: white;
+}
+.hh #trend-plot {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 790px;
+  max-height: 290px;
+  margin-inline: auto;
+}
+.hh #trend-plot text {
+  fill: var(--h-muted);
+  font: 13px / 1.3 system-ui, sans-serif;
+}
+.hh #trend-plot [data-trend-day] {
+  cursor: pointer;
+}
+.hh label.hh-trend-day {
+  display: flex;
+  width: fit-content;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  font-size: 14px;
+}
+.hh .hh-trend-day select {
+  width: auto;
+  min-height: 36px;
+  margin: 0;
+  padding: 5px 12px;
+}
+.hh #trend-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.hh #trend-values span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.hh #trend-values i {
+  width: 9px;
+  height: 9px;
+  flex: none;
+}
+.hh #trend-values .costco {
+  border-radius: 50%;
+  background: #5243a5;
+}
+.hh #trend-values .naver {
+  background: #157456;
+}
+.hh #trend-values .coupang {
+  background: #aa471d;
+  clip-path: polygon(50% 0,100% 100%,0 100%);
+}

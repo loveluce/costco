@@ -10,7 +10,8 @@
   <link rel="apple-touch-icon" href="./icon-192.png">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./style.css">
-  <link rel="stylesheet" href="./household.css">
+  <link rel="stylesheet" href="./household.css?v=20261204-links">
+  <link rel="stylesheet" href="./price-chart.css">
 </head>
 <body class="hh">
   <a class="hh-skip" href="#main">본문으로 이동</a>
@@ -46,7 +47,7 @@
           <div><h1>코스트코 가격 조회</h1><p>가격표를 찍고 이전 가격, 네이버 쇼핑, 쿠팡과 비교하세요.</p></div>
           <div class="hh-capture-actions">
             <button id="photo" type="button" class="hh-btn hh-camera"><span class="camera-icon" aria-hidden="true"></span>가격표 사진 찍기</button>
-            <button id="open-online" type="button" class="hh-btn hh-secondary" aria-controls="market-card">네이버·쿠팡 가격 저장</button>
+            <button id="open-online" type="button" class="hh-btn hh-secondary" aria-controls="market-card">네이버·쿠팡 상품 링크</button>
           </div>
           <form class="hh-search" id="lookup-form" role="search">
             <label class="hh-vh" for="query">상품명, 상품번호, 바코드 또는 네이버·쿠팡 상품 링크</label>
@@ -70,7 +71,7 @@
           <button id="manual" type="button" class="hh-btn hh-secondary">직접 가격 입력</button>
         </div>
         <div id="product-work" hidden>
-          <nav class="hh-jumps" aria-label="상품 비교 바로가기"><a href="#entry-card">가격 입력</a><a href="#previous-card">이전 가격</a><a href="#market-card" data-market-jump="naver">네이버 비교</a><a href="#market-card" data-market-jump="coupang">쿠팡 비교</a></nav>
+          <nav class="hh-jumps" aria-label="상품 비교 바로가기"><a href="#entry-card">가격 입력</a><a href="#previous-card">이전 가격</a><a href="#market-card" data-market-jump="naver">네이버 비교</a><a href="#market-card" data-market-jump="coupang">쿠팡 비교</a><a href="#price-trend">가격 변화</a></nav>
           <div class="hh-columns">
             <section class="hh-card" id="entry-card">
               <div class="hh-title"><h2 id="entry-heading">상품과 가격</h2><button id="clear" type="button" class="hh-link">새로 입력</button></div>
@@ -104,6 +105,10 @@
               <section class="hh-card" id="previous-card"><h2>이전 가격 비교</h2><div id="previous"></div><div id="preview-alert"></div></section>
               <section class="hh-card hh-market" id="market-card">
                 <h2>온라인 가격 비교</h2>
+                <div class="hh-shop-links hh-product-links" aria-label="저장한 상품 링크">
+                  <a id="naver-open" class="hh-btn hh-naver-btn" target="_blank" rel="noopener noreferrer" hidden>네이버 상품 열기 ↗</a>
+                  <a id="coupang-open" class="hh-btn hh-coupang-btn" target="_blank" rel="noopener noreferrer" hidden>쿠팡 상품 열기 ↗</a>
+                </div>
                 <label>쇼핑몰 검색어<input id="market-query" type="search" maxlength="200" placeholder="코스트코 상품명"></label>
                 <p class="hh-note">같은 용량·규격의 상품을 골라 두 곳 모두 병, 팩, 매 등 같은 기준으로 개수를 입력하세요.</p>
                 <div class="hh-market-tabs" role="tablist" aria-label="비교할 쇼핑몰">
@@ -116,7 +121,7 @@
                   <a id="naver-fallback" class="hh-link" target="_blank" rel="noopener noreferrer" hidden>네이버 통합검색 ↗</a>
                 </div>
                 <label>상품 링크<input type="url" inputmode="url" autocomplete="off" maxlength="2000" id="naver-url" placeholder="상품의 공유 링크를 붙여넣으세요"></label>
-                <div class="hh-title"><small class="hh-meta">붙여넣으면 쇼핑몰을 인식해 공동 기록에 저장해요.</small><button type="button" class="hh-link" id="naver-read">링크 읽기</button></div>
+                <div class="hh-title"><small class="hh-meta">링크를 붙여넣고 상품을 열어 확인한 가격을 기록하세요.</small><button type="button" class="hh-link" id="naver-read">링크 저장</button></div>
                 <label>온라인 상품명 · 옵션<input id="naver-title" maxlength="200" placeholder="선택한 상품과 묶음 구성"></label>
                 <details class="hh-detail" id="naver-paste-box"><summary>네이버 상품 정보 붙여넣기</summary>
                   <label for="naver-text" class="hh-vh">네이버 상품 정보</label>
@@ -141,7 +146,7 @@
                 </div>
                 <p class="hh-note">로켓배송을 원하면 쿠팡 검색 결과에서 로켓배송 필터를 선택하세요. 같은 용량·옵션을 고르고 내 계정에 적용되는 가격과 배송비를 확인하세요.</p>
                 <label>상품 링크<input type="url" inputmode="url" autocomplete="off" maxlength="2000" id="coupang-url" placeholder="상품의 공유 링크를 붙여넣으세요"></label>
-                <div class="hh-title"><small class="hh-meta">붙여넣으면 쇼핑몰을 인식해 공동 기록에 저장해요.</small><button type="button" class="hh-link" id="coupang-read">링크 읽기</button></div>
+                <div class="hh-title"><small class="hh-meta">링크를 붙여넣고 상품을 열어 확인한 가격을 기록하세요.</small><button type="button" class="hh-link" id="coupang-read">링크 저장</button></div>
                 <label>온라인 상품명 · 옵션<input id="coupang-title" maxlength="200" placeholder="선택한 상품과 묶음 구성"></label>
                 <details class="hh-detail" id="coupang-paste-box"><summary>쿠팡 상품 정보 붙여넣기</summary>
                   <label for="coupang-text" class="hh-vh">쿠팡 상품 정보</label>
@@ -168,6 +173,20 @@
               </section>
             </div>
           </div>
+          <section class="hh-card hh-trend-panel" id="price-trend" aria-labelledby="trend-heading" tabindex="-1">
+            <h2 id="trend-heading">가격 변화</h2>
+            <div class="hh-trend-switch" role="group" aria-label="그래프 가격 기준">
+              <button type="button" id="trend-pack" aria-pressed="true">상품 판매가</button>
+              <button type="button" id="trend-unit" aria-pressed="false">개당 단가</button>
+            </div>
+            <p id="trend-empty" class="hh-empty"></p>
+            <div id="trend-body" hidden>
+              <svg id="trend-plot" viewBox="0 0 400 174" role="img" aria-label="판매처별 가격 변화"></svg>
+              <label class="hh-trend-day">기록일<select id="trend-day"></select></label>
+              <div id="trend-values" aria-live="polite"></div>
+              <p class="hh-note" id="trend-basis"></p>
+            </div>
+          </section>
         </div>
       </section>
       <section id="history" hidden>
@@ -188,6 +207,6 @@
     </div>
   </main>
   <dialog id="photo-dialog" aria-label="가격표 사진 읽기"></dialog>
-  <script type="module" src="./household.js"></script>
+  <script type="module" src="./household.js?v=20261204-links"></script>
 </body>
 </html>

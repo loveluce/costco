@@ -17,17 +17,59 @@ export function linkMarket(raw) {
   return '';
 }
 
+// Match the product and option addresses that Apps Script persists in the sheet.
+export function canonicalOfferUrl(raw) {
+  const market=linkMarket(raw);
+  if (!market || raw.length>2000 || /[\s\\<>"\x00-\x1f\x7f]/u.test(raw)) return '';
+  const u=new URL(raw), host=u.hostname, path=u.pathname.replace(/\/$/u,'');
+  if (/%(?:2e|2f|5c|00|0a|0d)/iu.test(path)) return '';
+  const share=host==='naver.me' || host==='coupa.ng' ? /^\/[\w-]+$/u.test(path) :
+    host==='link.coupang.com' && /^\/(?:a|re)\/[\w-]+$/u.test(path) ||
+    host==='shopping.naver.com' && /^\/(?:bridge\/link|link(?:\/[\w-]+)?)$/iu.test(path);
+  if (share) return u.origin+path+u.search;
+  let base;
+  if (market==='coupang' && /^(?:(?:www|m)\.)?coupang\.com$/u.test(host) && /^\/(?:vp|vm)\/products\/[1-9]\d*$/u.test(path)) {
+    base='https://www.coupang.com'+path.replace(/^\/vm\//u,'/vp/');
+  } else if (/^(?:m\.)?(?:smartstore|brand)\.naver\.com$/u.test(host) && /^\/[\w%.\-]+\/products\/[1-9]\d*$/iu.test(path)) {
+    base='https://'+host.replace(/^m\./u,'')+path;
+  } else if (/^(?:(?:m|msearch|search)\.)?shopping\.naver\.com$/u.test(host) &&
+      /^\/(?:window-products\/[\w-]+|ns\/products|(?:ns\/)?catalog)\/[1-9]\d*$/iu.test(path)) {
+    base=u.origin+path;
+  } else return '';
+  const options=new Map();
+  for (const pair of u.search.slice(1).split('&')) {
+    const eq=pair.indexOf('=');
+    if (eq<1) continue;
+    const name=pair.slice(0,eq), value=pair.slice(eq+1);
+    const variant=market==='coupang' ? /^(?:itemId|vendorItemId)$/u.test(name) : /^(?:option|variant|sku)[\w]*$/iu.test(name);
+    if (!variant) continue;
+    if (options.has(name) || !/^[\w%.,+\-]{1,240}$/u.test(value) || market==='coupang' && !/^[1-9]\d*$/u.test(value)) return '';
+    options.set(name,name+'='+value);
+  }
+  return base+(options.size?'?'+[...options.keys()].sort().map(k=>options.get(k)).join('&'):'');
+}
+
+function listingLinks(content) {
+  const links=content.match(/https:\/\/[^\s<>"'\[\]()]+/giu) || [];
+  return [...new Set(links.map(s=>canonicalOfferUrl(s.replace(/[.,，。〉》]+$/u,''))).filter(Boolean))];
+}
+
+export function twoShopLinks(text) {
+  const urls=listingLinks(String(text||'').slice(0,16000).replace(/&amp;|&#38;/giu,'&'));
+  return urls.length===2 && linkMarket(urls[0])!==linkMarket(urls[1]) ?
+    urls.map(url=>sharedListing(url)) : [];
+}
+
 export function sharedListing(text, richUrl='', richTitle='') {
-  const content=String(text || '').slice(0,16000);
-  const links=(content.match(/https:\/\/[^\s<>"']+/gi)||[]).map(s=>s.replace(/[\]).,，。〉》]+$/u,''));
-  if (!links.length && richUrl) links.push(richUrl);
-  const candidates=[...new Set(links.filter(link=>linkMarket(link)))];
+  const content=String(text || '').slice(0,16000).replace(/&amp;|&#38;/giu,'&');
+  const candidates=listingLinks(content), rich=canonicalOfferUrl(richUrl);
+  if (!candidates.length && rich) candidates.push(rich);
   if (candidates.length!==1) return null;
   const url=candidates[0];
   const parsed=parseShoppingListing(content);
-  const lines=content.replace(url,'').replace(/쿠팡을?\s*추천합니다[!. ]*/gu,'').split(/[\n\r]+/u)
+  const lines=content.replace(/https:\/\/[^\s<>"'\[\]()]+/giu,'').replace(/쿠팡을?\s*추천합니다[!. ]*/gu,'').split(/[\n\r]+/u)
     .map(s=>s.trim()).filter(s=>s && !/^(?:https?:|네이버\s*쇼핑$|쿠팡$|공유하기$|무료\s*배송|로켓배송$|(?:총\s*수량|총\s*개수|구성|배송[비료]|판매가|상품\s*(?:가격|금액|가)|\d[\d,]*\s*원))/u.test(s));
-  const title=lines.length===1 && /[\p{L}]/u.test(lines[0]) ? lines[0] : (richUrl===url ? richTitle : '');
+  const title=lines.length===1 && /[\p{L}]/u.test(lines[0]) ? lines[0] : (rich===url ? richTitle : '');
   return {market:linkMarket(url),url,title:String(title||'').replace(/\s+/gu,' ').trim().slice(0,200),...parsed};
 }
 
@@ -80,15 +122,39 @@ function element(tag, text, className) {
   return node;
 }
 
+function matchesLink(row,data) {
+  if (!data.url || row.market!==data.market) return false;
+  const url=canonicalOfferUrl(data.url);
+  if (!url || ![row.url,row.resolved].some(saved=>canonicalOfferUrl(saved)===url)) return false;
+  if (row.title && data.title && norm(row.title)!==norm(data.title)) return false;
+  const unnamed=r=>!r.product && !r.itemNo && !r.barcode;
+  return matchesOffer(row,data) || unnamed(row) && unnamed(data);
+}
+
+async function dailyLinkId(row) {
+  // Two devices starting the same daily observation must address the same sheet row.
+  const identity=row.itemNo || row.barcode || norm(row.product);
+  const key=JSON.stringify([row.market,canonicalOfferUrl(row.url),row.day,identity,norm(row.pack),norm(row.title)]);
+  const bytes=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(key)));
+  const hex=Array.from(bytes.slice(0,16),b=>b.toString(16).padStart(2,'0')).join('');
+  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
+}
+
 export function initOnlineRecords({context, costcoRows, epoch, active, onAuthError, onWrite, update, openProduct, showMarket, amount}) {
   let rows=[], states={}, historyLimit=25, readError='';
   const ctl=(id,key)=>el(id+'-'+key);
   const ids=Object.keys(marketName);
-  const fresh=()=>({selected:null,explicit:false,dirty:false,busy:false,skipRecall:false,retry:null,newId:crypto.randomUUID(),inputUrl:'',listSignature:null});
+  const fresh=()=>({selected:null,source:null,explicit:false,editing:false,dirty:false,busy:false,skipRecall:false,retry:null,newId:crypto.randomUUID(),inputUrl:'',listSignature:null});
   const number=(id,key)=>ctl(id,key).value.trim()==='' ? null : Number(ctl(id,key).value);
   const say=(id,msg='',error=false)=>{
     const out=ctl(id,'status'); out.textContent=msg; out.classList.toggle('error',error);
   };
+  function showLink(id,url) {
+    const a=ctl(id,'open'), href=canonicalOfferUrl(url);
+    const valid=Boolean(href) && linkMarket(href)===id;
+    a.hidden=!valid;
+    if (valid) a.href=href; else a.removeAttribute('href');
+  }
   function enable(id) {
     const s=states[id];
     for (const key of ['url','title','price','count','shipping','day','read','save','new','text']) ctl(id,key).disabled=s.busy;
@@ -98,10 +164,10 @@ export function initOnlineRecords({context, costcoRows, epoch, active, onAuthErr
   }
   function fill(id,row,explicit=false) {
     const s=states[id];
-    s.selected=row; s.inputUrl=row.url; s.explicit=explicit; s.dirty=false; s.skipRecall=false; s.retry=null;
+    s.selected=row; s.source=null; s.inputUrl=row.url; s.explicit=explicit; s.editing=false; s.dirty=false; s.skipRecall=false; s.retry=null;
     for (const key of ['url','title','day']) ctl(id,key).value=row[key]||'';
     for (const [key,input] of Object.entries(numericFields)) ctl(id,input).value=row[key]??'';
-    enable(id);
+    showLink(id,row.url); enable(id);
   }
   function clearOne(id,skipRecall=false) {
     states[id]=fresh();
@@ -109,11 +175,13 @@ export function initOnlineRecords({context, costcoRows, epoch, active, onAuthErr
     for (const key of ['url','title','price','count','shipping','text']) ctl(id,key).value='';
     ctl(id,'paste-box').open=false; ctl(id,'parse-msg').textContent='';
     ctl(id,'day').value=today(); ctl(id,'saved').replaceChildren();
-    enable(id); say(id);
+    showLink(id,''); enable(id); say(id);
   }
   function reset() { for (const id of ids) clearOne(id); }
   function bodyFor(id) {
-    return {...context(),market:id,url:ctl(id,'url').value.trim(),title:ctl(id,'title').value.trim(),
+    const product={...context()};
+    if (states[id].source?.parent) product.parent=states[id].source.parent;
+    return {...product,market:id,url:ctl(id,'url').value.trim(),title:ctl(id,'title').value.trim(),
       day:ctl(id,'day').value || today(),price:number(id,'price'),pieces:number(id,'count'),shipping:number(id,'shipping')};
   }
   function commitLocal(row) {
@@ -121,14 +189,33 @@ export function initOnlineRecords({context, costcoRows, epoch, active, onAuthErr
     onWrite();
     renderHistory();
   }
-  function select(row,fromHistory) {
-    if (fromHistory && openProduct(row)===false) return;
+  function select(row,fromHistory,destination) {
     const id=row.market;
     if (states[id].busy) return;
+    if (fromHistory && openProduct(row)===false) return;
     showMarket(id); fill(id,row,true);
-    say(id,row.day+' 기록을 수정 중이에요.');
+    states[id].editing=!destination;
+    say(id,destination ? row.day+' 가격 기록이에요.' : row.day+' 기록을 수정 중이에요.');
     update();
-    ctl(id,'url').scrollIntoView({block:'center'});
+    (destination || ctl(id,'url')).scrollIntoView({block:'center'});
+  }
+  function startToday(row,fromHistory,focus=true) {
+    const id=row.market;
+    if (states[id].busy || fromHistory && openProduct(row)===false) return;
+    const day=today();
+    const existing=findDaily({...row,day}).row;
+    showMarket(id);
+    if (existing) fill(id,existing,true);
+    else {
+      clearOne(id,true);
+      const s=states[id];
+      s.source=row; s.inputUrl=row.url; s.dirty=true;
+      ctl(id,'url').value=row.url; ctl(id,'title').value=row.title||'';
+      ctl(id,'count').value=row.pieces??''; showLink(id,row.url);
+    }
+    say(id,day+'에 확인한 판매가를 입력하세요.');
+    update();
+    if (focus) ctl(id,'price').focus();
   }
   function display(row,fromHistory,parent) {
     const box=element('div','','hh-saved-offer'), info=element('div'), buttons=element('div','','hh-offer-actions');
@@ -136,8 +223,17 @@ export function initOnlineRecords({context, costcoRows, epoch, active, onAuthErr
     info.append(element('strong',(fromHistory?marketName[row.market]+' · ':'')+(row.title || product || row.itemNo || row.barcode || '상품 링크')),
       element('small',[row.day,fromHistory?product:'',row.price==null?'가격 확인 필요':amount(row.price),
         row.pieces!=null?row.pieces+'개':'',row.shipping!=null?'배송비 '+amount(row.shipping):''].filter(Boolean).join(' · '),'hh-meta'));
-    if (row.url && linkMarket(row.url)===row.market) {
-      const a=element('a','상품 열기','hh-link'); a.href=row.url; a.target='_blank'; a.rel='noopener noreferrer'; buttons.append(a);
+    const href=canonicalOfferUrl(row.url);
+    if (href && linkMarket(href)===row.market) {
+      const a=element('a',marketName[row.market]+' 상품 열기','hh-link'); a.href=href; a.target='_blank'; a.rel='noopener noreferrer'; buttons.append(a);
+    }
+    if (row.day!==today() && href) {
+      const add=element('button','오늘 가격 기록','hh-link'); add.type='button';
+      add.addEventListener('click',()=>startToday(row,fromHistory)); buttons.append(add);
+    }
+    if (fromHistory) {
+      const chart=element('button','가격 변화','hh-link'); chart.type='button';
+      chart.addEventListener('click',()=>select(row,true,el('price-trend'))); buttons.append(chart);
     }
     const edit=element('button','수정','hh-link'); edit.type='button';
     edit.setAttribute('aria-label',(row.title||row.product||'저장된 상품')+' '+marketName[row.market]+' 가격 수정');
@@ -145,6 +241,13 @@ export function initOnlineRecords({context, costcoRows, epoch, active, onAuthErr
     box.append(info,buttons); return box;
   }
   function ordered(a,b) { return b.day.localeCompare(a.day) || b.updated.localeCompare(a.updated); }
+  function findDaily(data) {
+    const matches=rows.filter(r=>r.day===data.day && matchesLink(r,data));
+    const exact=data.title ? matches.filter(r=>norm(r.title)===norm(data.title)) : [];
+    const candidates=exact.length ? exact : matches;
+    return {row:candidates.length===1 ? candidates[0] : null,ambiguous:candidates.length>1};
+  }
+  const chooseOption='이 링크로 저장한 기록이 여러 개예요. 기록에서 해당 옵션의 수정을 누르거나, 온라인 상품명에 옵션을 구분해 입력하세요.';
   function renderHistory() {
     const q=norm(el('history-query').value);
     const parents=new Map(costcoRows().map(r=>[r.submission,r]));
@@ -176,7 +279,7 @@ export function initOnlineRecords({context, costcoRows, epoch, active, onAuthErr
       }
     }
   }
-  async function persist(id,data,selected,importing) {
+  async function persist(id,data,selected,savingLink=false) {
     const s=states[id];
     if (s.busy) return;
     if (!active()) return;
@@ -190,19 +293,22 @@ export function initOnlineRecords({context, costcoRows, epoch, active, onAuthErr
       }
     }
     if (selected?.parent) data.parent=selected.parent;
-    const stamp=epoch(), version=selected?.version || '', signature=JSON.stringify([data,selected?.id,version,importing]);
-    if (s.retry?.signature!==signature)
-      s.retry={signature,row:{...data,id:selected?.id || s.newId,op:crypto.randomUUID()}};
+    const stamp=epoch(), version=selected?.version || '', signature=JSON.stringify([data,selected?.id,version]);
     s.busy=true; enable(id);
-    say(id,importing?'링크를 저장하고 상품 정보를 읽는 중이에요.':'공동 가격표에 저장하고 있어요.');
+    say(id,'공동 가격표에 저장하고 있어요.');
     try {
-      const result=await saveOnlinePrice(s.retry.row,version,importing);
+      if (s.retry?.signature!==signature) {
+        const rowId=selected?.id || (data.url ? await dailyLinkId(data) : s.newId);
+        s.retry={signature,row:{...data,id:rowId,op:crypto.randomUUID()}};
+      }
       if (!active() || stamp!==epoch()) return;
-      const row=importing?result.row:result;
+      const row=await saveOnlinePrice(s.retry.row,version,false);
+      if (!active() || stamp!==epoch()) return;
       commitLocal(row);
       if (states[id]===s) {
         fill(id,row,false);
-        say(id,importing?result.message:selected?'수정한 가격을 공동 기록에 저장했어요.':'온라인 가격을 공동 기록에 저장했어요.');
+        say(id,savingLink && row.price==null ? '링크를 저장했어요. 상품을 열어 판매가를 확인한 뒤 입력하세요.' :
+          '온라인 상품 기록을 저장했어요.');
       }
       update();
     } catch (err) {
@@ -220,13 +326,21 @@ export function initOnlineRecords({context, costcoRows, epoch, active, onAuthErr
     const s=states[id];
     if (s.busy) return;
     const prior=s.selected, data=bodyFor(id);
-    const same=prior && (clip.url===prior.url || clip.url===prior.resolved);
-    const target=prior && (s.explicit || same && prior.day===today()) ? prior : null;
+    const candidate={...data,url:clip.url,title:clip.title||'',day:today()};
+    const same=prior && matchesLink(prior,candidate);
+    const daily=findDaily(candidate);
+    const editCurrent=s.editing && same && data.day===prior.day;
+    const target=editCurrent ? prior : daily.row;
     // A different option or a new day's observation must never inherit the previous quoted price.
-    const freshLink=prior ? !same || !target : s.inputUrl && s.inputUrl!==clip.url;
-    if (freshLink) {
+    if (target && target!==prior) {
+      for (const key of ['title','price','pieces','shipping','day']) data[key]=target[key];
+    } else if (prior ? !same || !target : s.inputUrl && canonicalOfferUrl(s.inputUrl)!==clip.url) {
       data.title=''; data.price=null; data.pieces=null; data.shipping=null;
       if (!target) data.day=today();
+    }
+    if (!target) {
+      data.day=candidate.day;
+      if (same && prior.parent) data.parent=prior.parent;
     }
     if (!target && (prior || s.inputUrl && s.inputUrl!==clip.url)) s.newId=crypto.randomUUID();
     s.selected=target; s.skipRecall=!target;
@@ -235,10 +349,24 @@ export function initOnlineRecords({context, costcoRows, epoch, active, onAuthErr
     ctl(id,'url').value=data.url; ctl(id,'title').value=data.title; ctl(id,'day').value=data.day;
     for (const [key,field] of Object.entries(numericFields)) ctl(id,field).value=data[key]??'';
     s.inputUrl=data.url; s.dirty=true;
+    showLink(id,data.url);
     update();
+    if (daily.ambiguous && !editCurrent) { say(id,chooseOption,true); return; }
     void persist(id,data,target,true);
   }
   for (const id of ids) {
+    ctl(id,'url').addEventListener('input',()=>showLink(id,ctl(id,'url').value.trim()));
+    for (const key of ['price','count','shipping']) {
+      const input=ctl(id,key);
+      input.addEventListener('input',()=>{
+        const s=states[id];
+        if (!s.editing && s.selected && s.selected.day!==today() && ctl(id,'day').value===s.selected.day) {
+          const value=input.value;
+          startToday(s.selected,false,false);
+          input.value=value;
+        }
+      });
+    }
     for (const key of ['url','title','price','count','shipping','day','text'])
       ctl(id,key).addEventListener('input',()=>{ states[id].dirty=true; });
     ctl(id,'url').addEventListener('paste',event=>{
@@ -255,20 +383,33 @@ export function initOnlineRecords({context, costcoRows, epoch, active, onAuthErr
     });
     ctl(id,'read').addEventListener('click',()=>importLink(id,sharedListing(ctl(id,'url').value)));
     ctl(id,'url').addEventListener('keydown',event=>{
-      if (event.key==='Enter') { event.preventDefault(); importLink(id,sharedListing(ctl(id,'url').value)); }
+      if (event.key==='Enter') {
+        event.preventDefault();
+        const clip=sharedListing(ctl(id,'url').value);
+        if (clip) { showLink(clip.market,clip.url); ctl(clip.market,'open').click(); }
+        importLink(id,clip);
+      }
     });
     ctl(id,'save').addEventListener('click',()=>{
       const data=bodyFor(id);
-      if (data.url && linkMarket(data.url)!==id) { say(id,'이 쇼핑몰의 상품 링크를 넣거나 ‘링크 읽기’를 누르세요.',true); return; }
-      if (data.url && data.url!==states[id].inputUrl) { importLink(id,sharedListing(data.url)); return; }
-      void persist(id,data,states[id].selected,false);
+      if (data.url && (!canonicalOfferUrl(data.url) || linkMarket(data.url)!==id)) { say(id,'이 쇼핑몰의 상품 링크를 확인하세요.',true); return; }
+      const s=states[id];
+      if (data.url && data.url!==s.inputUrl && !(s.selected && s.editing)) {
+        importLink(id,sharedListing(data.url)); return;
+      }
+      const daily=findDaily(data), same=s.selected && (!data.url || matchesLink(s.selected,data));
+      const editing=s.selected && (s.editing || same && s.selected.day===data.day && !daily.ambiguous);
+      if (daily.ambiguous && !editing) { say(id,chooseOption,true); return; }
+      const target=editing ? s.selected : daily.row;
+      void persist(id,data,target);
     });
     ctl(id,'new').addEventListener('click',()=>{clearOne(id,true); update(); ctl(id,'url').focus();});
   }
   el('history-query').addEventListener('input',()=>{historyLimit=25; renderHistory();});
   el('more-offers').addEventListener('click',()=>{historyLimit+=25; renderHistory();});
   reset();
-  return {reset,syncProduct,importLink,renderHistory,markDirty(id){states[id].dirty=true;},
+  return {reset,syncProduct,importLink,renderHistory,records:()=>rows,
+    markDirty(id){states[id].dirty=true;},
     replace(next,msg=''){rows=next; readError=msg;},
     clear(){rows=[]; historyLimit=25; readError=''; reset(); renderHistory();}};
 }

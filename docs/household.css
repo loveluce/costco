@@ -143,6 +143,9 @@
 .hh #legacy-content fieldset { margin: 12px 0; border: 1px solid var(--h-line); border-radius: 9px; }
 .hh #legacy-content button { border: 1px solid var(--h-line); padding: 8px 11px; background: #f6f4fb; color: var(--purple); border-radius: 7px; margin: 5px 6px 5px 0; }
 .hh .hh-shop-links { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hh .hh-product-links:has(> a:not([hidden])) { gap: 8px; }
+.hh .hh-product-links:not(:has(> a:not([hidden]))) { display: none; }
+.hh .hh-product-links > a { flex: 1 1 9em; }
 .hh label.hh-remember { display: flex; align-items: center; gap: 9px; margin-top: 3px; min-height: 36px; cursor: pointer; font-weight: 500; }
 .hh label.hh-remember input[type="checkbox"] { accent-color: var(--purple); min-height: 18px; width: 18px; height: 18px; margin: 0; padding: 0; }
 
@@ -168,6 +171,8 @@
 .hh .hh-saved-offer > .hh-offer-actions { flex-wrap: wrap; justify-content: end; }
 .hh .hh-saved-offer a { color: var(--deep); }
 @media (max-width: 480px) {
+  .hh .hh-edit-row { flex-wrap: wrap; }
+  .hh .hh-edit-row > .hh-row { flex-basis: 100%; }
   .hh .hh-saved-offer { grid-template-columns: minmax(0,1fr); }
   .hh .hh-saved-offer > .hh-offer-actions { justify-content: start; }
 }

@@ -7,7 +7,9 @@ import {naverShoppingUrl, naverSearchUrl, parseNaverListing} from './household-n
 import {coupangSearchUrl, parseCoupangListing} from './household-shopping.js';
 import {initLegacyImport} from './legacy-import.js';
 
-import {initOnlineRecords, clipboardListing, sharedListing} from './online-records.js';
+import {initOnlineRecords, clipboardListing, sharedListing, twoShopLinks} from './online-records.js?v=20261204-links';
+import {productHistory} from './price-history.js';
+import {initPriceChart} from './price-chart.js';
 
 const markets = [
   {id:'naver',name:'네이버',search:naverShoppingUrl,parse:parseNaverListing},
@@ -29,6 +31,8 @@ let lastLoad = 0, loadPromise = null, importMounted = false;
 let retry = null, savedSignature = '', photoDraft = false;
 let previewUUID = crypto.randomUUID();
 let editingCostco = null, selectedParent = '', customSearch = null, typingLookup = false;
+const drawHistory = initPriceChart();
+let plottedProduct = null;
 const online = initOnlineRecords({
   context:offerContext, costcoRows:()=>rows, epoch:()=>epoch, active:()=>active, onAuthError:sessionError,
   onWrite:()=>{ revision++; loadPromise=null; lastLoad=0; void loadRows(true); },
@@ -209,23 +213,32 @@ function updateShortcuts() {
   el('online-shortcuts').hidden = !query;
   for (const market of markets) setSearchLink('lookup-'+market.id, market.search(query));
 }
-function pasteQuickOffer(clip, typed) {
-  if (!active || saving || !clip) return false;
+function pasteQuickOffers(clips, typed) {
+  if (!active || saving || !clips.length) return false;
   if (el('product-work').hidden || typingLookup) {
     const product=typed && !typed.includes('https://') ? typed.trim().slice(0,140) : '';
     openDraft({product}); resultsFor=null; el('query').value=product;
   }
   typingLookup=false;
-  showView('lookup',false); showMarket(clip.market); updateComparisons();
-  online.importLink(clip.market,clip);
-  el(clip.market+'-url').scrollIntoView({block:'center'});
+  showView('lookup',false); updateComparisons();
+  for (const clip of clips) online.importLink(clip.market,clip);
+  const firstMarket=clips[0].market;
+  showMarket(firstMarket);
+  el(firstMarket+'-url').scrollIntoView({block:'center'});
   return true;
 }
+function readQuickOffers(text, clipboard) {
+  const pair=twoShopLinks(text);
+  if (pair.length) return pair;
+  const one=clipboard ? clipboardListing(clipboard) : sharedListing(text);
+  return one ? [one] : [];
+}
 el('query').addEventListener('paste',event=>{
-  if (pasteQuickOffer(clipboardListing(event.clipboardData),el('query').value)) event.preventDefault();
+  const clipboard=event.clipboardData;
+  if (clipboard && pasteQuickOffers(readQuickOffers(clipboard.getData('text/plain'),clipboard),el('query').value)) event.preventDefault();
 });
 el('query').addEventListener('input', event => {
-  if (event.inputType==='insertFromPaste' && pasteQuickOffer(sharedListing(el('query').value),'')) return;
+  if (event.inputType==='insertFromPaste' && pasteQuickOffers(readQuickOffers(el('query').value),'')) return;
   typingLookup=true; updateShortcuts();
 });
 el('market-query').addEventListener('input', () => {
@@ -273,6 +286,7 @@ function clearMarketQuotes() {
 }
 function clearDraft() {
   online.reset();
+  plottedProduct=null; drawHistory(null);
   editingCostco=null; selectedParent=''; customSearch=null; typingLookup=false;
   el('market-query').value='';
   el('entry-heading').textContent='상품과 가격';
@@ -330,7 +344,15 @@ function renderRows(id, records, empty, action, limit = records.length) {
     const wrapper=node('div','','hh-edit-row'), edit=node('button','수정','hh-link');
     edit.type='button'; edit.setAttribute('aria-label',row.product+' 매장 기록 수정');
     edit.addEventListener('click',()=>editCostco(row));
-    wrapper.append(pick,edit); container.append(wrapper);
+    const trend=node('button','가격 변화','hh-link'); trend.type='button';
+    trend.setAttribute('aria-label',row.product+' 가격 변화');
+    trend.addEventListener('click',()=>{
+      if (saving) return;
+      selectRow(row);
+      el('price-trend').focus({preventScroll:true});
+      el('price-trend').scrollIntoView({block:'start'});
+    });
+    wrapper.append(pick,trend,edit); container.append(wrapper);
   }
 }
 function selectRow(row, fromScan = false) {
@@ -371,7 +393,7 @@ function search() {
   if (saving) return;
   const query = el('query').value.trim();
   if (!query) { status('lookup-msg','상품명, 상품번호 또는 바코드를 입력하세요.',true); el('query').focus(); return; }
-  if (pasteQuickOffer(sharedListing(query),'')) return;
+  if (pasteQuickOffers(readQuickOffers(query),'')) return;
   const digits = /^#?\d+$/.test(query);
   const gtin = digits ? normalizeGtin(query) : '';
   openDraft(digits ? (gtin ? {barcode:gtin} : {itemNo:query.replace(/^#/,'')}) : {product:query});
@@ -472,6 +494,17 @@ function updateAlerts() {
   if (alertItems.length) list.append(...alertItems.map(displayAlert));
   else list.append(node('p','현재 차액 문의 후보가 없어요. 구매할 때 ‘실제 구매’를 선택하고 매장·상품번호 또는 바코드·포장 규격과 수량을 기록해 두세요.','hh-empty'));
 }
+function updatePriceChart() {
+  const offerLinks=markets.map(({id})=>({
+    market:id,url:el(id+'-url').value.trim(),title:el(id+'-title').value.trim(),pieces:numberInput(el(id+'-count'))
+  })).filter(offer=>offer.url);
+  const context={...offerContext(),offerLinks};
+  const key=JSON.stringify(context);
+  const offers=online.records();
+  if (plottedProduct?.key===key && plottedProduct.rows===rows && plottedProduct.offers===offers) return;
+  plottedProduct={key,rows,offers};
+  drawHistory(productHistory(rows,offers,context),key);
+}
 function updateComparisons() {
   if (el('product-work').hidden) return;
   const draft = draftRow();
@@ -514,6 +547,7 @@ function updateComparisons() {
   const query = shoppingQuery(draft);
   if (customSearch===null && el('market-query').value!==query) el('market-query').value=query;
   online.syncProduct();
+  updatePriceChart();
   setSearchLink('naver-fallback',naverSearchUrl(query));
   updateShortcuts();
   const reference = draft.price > 0 ? draft : last;
@@ -566,7 +600,7 @@ function renderQuoteSummary(costcoLabel,costcoUnit,onlineUnits) {
     (diff > 0 ? '쿠팡이' : '네이버가')+' 개당 '+amount(Math.abs(diff))+' 저렴해요.';
 }
 for (const {id,parse} of markets) {
-  for (const key of ['price','count','shipping']) el(id+'-'+key).addEventListener('input',updateComparisons);
+  for (const key of ['price','count','shipping','url','title']) el(id+'-'+key).addEventListener('input',updateComparisons);
   el('parse-'+id).addEventListener('click', () => {
     const data = parse(el(id+'-text').value);
     online.markDirty(id);
