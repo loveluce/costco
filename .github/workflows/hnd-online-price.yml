@@ -65,7 +65,14 @@ jobs:
           import {createHash, randomBytes, randomUUID} from 'node:crypto';
           import {existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync} from 'node:fs';
           import {setTimeout as sleep} from 'node:timers/promises';
-          function readProduct() {
+          function matchesOption(value, wanted) {
+            const split=s=>/^(?:(\d+)\s*[.)]\s*)?(.*?)(?:\s*\(([+-]\s*[\d,]+\s*원)\))?$/u.exec(String(s||'').normalize('NFKC').replace(/\s+/gu,' ').trim());
+            const actual=split(value), requested=split(wanted);
+            return !!requested[2] && actual[2]===requested[2] &&
+              (!requested[1] || requested[1]===actual[1]) &&
+              (!requested[3] || requested[3].replace(/\s/gu,'')===String(actual[3]||'').replace(/\s/gu,''));
+          }
+          function readProduct(action='', wanted='') {
             const url = new URL(location.href);
             const naver = /^(?:m\.)?(?:brand|smartstore)\.naver\.com$/.test(url.hostname);
             const coupang = /^(?:www\.|m\.)?coupang\.com$/.test(url.hostname);
@@ -74,7 +81,7 @@ jobs:
                coupang && /^\/(?:vp|vm)\/products\/[1-9]\d*\/?$/.test(url.pathname));
             if (!supported) return {kind:'other'};
 
-            const fail = message => ({kind:'message', message});
+            const fail = (message,status,option='') => ({kind:'message', message, status, option});
             const clean = value => String(value || '').normalize('NFKC').replace(/\s+/gu,' ').trim();
             const visible = node => node.checkVisibility ? node.checkVisibility({visibilityProperty:true}) : !!node.getClientRects().length;
             const money = value => {
@@ -87,6 +94,33 @@ jobs:
                 .map(match => money(match[1]));
               const unique = [...new Set(values)];
               return unique.length === 1 ? unique[0] : null;
+            }
+            function naverTotal(text, count) {
+              const labels=[...text.matchAll(/(?:^|\n)[ \t]*총\s*(?:(?:상품|결제)\s*)?금액(?=[:：\s\d]|$)/gu)];
+              const amounts=new Set();
+              for (const label of labels) {
+                const after=text.slice(label.index+label[0].length);
+                const found=/^[\s:：]*(?:도움말(?:[ \t]*(?:열기|보기))?\s*)?(?:총\s*수량\s*[:：]?\s*(\d{1,7})\s*개\s*)?([\d,]+\s*원)(?=[ \t]*(?:\n|$))/u.exec(after);
+                if (!found || found[1] && Number(found[1])!==count) return {present:true};
+                const price=money(found[2]);
+                if (!price) return {present:true};
+                const next=/^[ \t]*\n\s*([\d,]+\s*원)(?=[ \t]*(?:\n|$))/u.exec(after.slice(found[0].length));
+                if (next && money(next[1])!==price) return {present:true};
+                amounts.add(price);
+              }
+              return {present:labels.length>0,price:amounts.size===1?[...amounts][0]:null};
+            }
+            function rowPrice(spin, option, count, panel) {
+              if (!option || count!==1) return null;
+              for (let row=spin.parentElement;row && row!==panel;row=row.parentElement) {
+                const text=(row.innerText||'').normalize('NFKC');
+                if (text.length>300) break;
+                const lines=text.split('\n').map(clean).filter(Boolean);
+                if (lines.length>3) break;
+                if (lines.length===3 && /^(?:상품명|옵션명)$/u.test(lines[0]) && lines[1]===option)
+                  return money(lines[2]);
+              }
+              return null;
             }
             function quantity(value) {
               const text = clean(value);
@@ -137,6 +171,33 @@ jobs:
               }
               return null;
             }
+            function requiredMenu(panel) {
+              const triggers=[...panel.querySelectorAll('[aria-haspopup="listbox"]')].filter(visible);
+              const groups=[];
+              for (const trigger of triggers) {
+                if (trigger.getAttribute('aria-disabled')==='true') continue;
+                for (let group=trigger.parentElement;group && group!==panel;group=group.parentElement) {
+                  const text=group.innerText||'';
+                  if (/추가\s*옵션|선택\s*사항/u.test(text)) break;
+                  if (/옵션\s*선택\s*\(?필수|필수\s*옵션/u.test(text)) {
+                    groups.push({trigger,group});
+                    break;
+                  }
+                }
+              }
+              if (groups.length!==1) return fail('필수 옵션 메뉴를 하나로 확인하지 못했습니다.','menu_missing');
+              const {trigger,group}=groups[0];
+              if (action==='menu') return {kind:'menu',control:trigger,expanded:trigger.getAttribute('aria-expanded')==='true'};
+              const ids=clean([trigger.getAttribute('aria-controls'),trigger.getAttribute('aria-owns')].filter(Boolean).join(' '));
+              const lists=ids ? [...new Set(ids.split(' '))].map(id=>document.getElementById(id)).filter(el=>el?.matches('[role="listbox"]') && visible(el)) :
+                [...group.querySelectorAll('[role="listbox"]')].filter(visible);
+              if (lists.length!==1) return fail('필수 옵션 목록이 표시되지 않았습니다.','list_missing');
+              const options=[...lists[0].querySelectorAll('[role="option"]')].filter(visible);
+              const matches=options.filter(el=>matchesOption(el.innerText,wanted));
+              if (matches.length!==1 || matches[0].getAttribute('aria-disabled')==='true' || /품절/u.test(matches[0].innerText))
+                return fail('필수 옵션 목록에서 요청한 이름의 구매 가능한 항목을 하나로 확인하지 못했습니다.','option_missing');
+              return {kind:'choice',control:matches[0]};
+            }
             const headings = [...document.querySelectorAll(naver ? 'h3,h2,h1' : '.prod-buy-header__title,h1,h2')]
               .filter(el => visible(el) && clean(el.innerText).length >= 3 &&
                 !el.closest('a,header,nav,footer,aside') && !/사용권한|접근\s*권한|Access Denied/i.test(el.innerText));
@@ -146,9 +207,9 @@ jobs:
               if (!region) continue;
               if (!panel || panel.contains(region) && panel !== region) { panel=region; title=clean(heading.innerText); }
             }
-            if (!panel) return fail('현재 탭에 읽을 수 있는 상품 상세·가격이 없어요. 상품이 정상적으로 표시된 탭에서 사용하세요.');
+            if (!panel) return fail('상품명과 구매 영역이 함께 표시되지 않았습니다.',naver?'panel_missing':undefined);
             const text = (panel.innerText || '').normalize('NFKC');
-            if (/^\s*(?:일시\s*품절|현재\s*품절|판매\s*(?:종료|중지))\s*$/mu.test(text)) return fail('현재 판매 중인 옵션을 확인할 수 없어요.');
+            if (/^\s*(?:일시\s*품절|현재\s*품절|판매\s*(?:종료|중지))\s*$/mu.test(text)) return fail('현재 판매 중인 옵션을 확인할 수 없어요.',naver?'sold_out':undefined);
             const cleanUrl = new URL(url.origin+url.pathname);
             for (const [key,value] of url.searchParams) {
               if (naver && /^(?:option|variant|sku)[a-z0-9_]*$/i.test(key) && value.length<=80 ||
@@ -158,24 +219,35 @@ jobs:
             let pieces = quantity(title);
             let option = '', purchaseCount = 1;
             if (naver) {
+              const required=/옵션\s*선택\s*\(?필수|필수\s*옵션/u.test(text);
               const rows = [...panel.querySelectorAll('input[type=number],input[role=spinbutton]')].filter(visible);
-              if (rows.length > 1) return fail('여러 옵션이 함께 선택되어 있어요. 비교할 옵션 하나만 남기고 다시 눌러 주세요.');
+              if (rows.length > 1) return fail('여러 옵션이 함께 선택되어 있습니다.','selection_unconfirmed');
+              if (!rows.length && required) {
+                if (action==='menu' || action==='choice') return requiredMenu(panel);
+                return fail('필수 옵션을 선택해야 합니다.','selection_required');
+              }
               if (rows.length) {
                 const spin=rows[0];
                 purchaseCount=Number(spin.value);
-                if (!(Number.isSafeInteger(purchaseCount) && purchaseCount>=1 && purchaseCount<=1e6)) return fail('선택 수량을 확인할 수 없어요.');
+                if (!(Number.isSafeInteger(purchaseCount) && purchaseCount>=1 && purchaseCount<=1e6) || wanted && purchaseCount!==1)
+                  return fail('요청한 옵션의 선택 수량을 확인하지 못했습니다.','selection_unconfirmed');
                 option=clean(spin.getAttribute('aria-label') || spin.getAttribute('title')).replace(/\s*수량\s*$/u,'').trim();
                 if (/^(?:상품|구매|주문|선택|수량\s*입력)$/u.test(option)) option='';
-                const total=labelled(text,'총\\s*(?:상품\\s*)?금액|총\\s*결제\\s*금액');
-                if (option || purchaseCount>1 || /옵션\s*선택.{0,8}필수/u.test(text)) price=total;
+                if ((required || wanted) && !option) return fail('선택된 옵션 이름을 확인하지 못했습니다.','selection_unconfirmed');
+                if (wanted && !matchesOption(option,wanted)) return fail('요청한 옵션과 선택된 항목이 일치하지 않습니다.','selection_unconfirmed');
+                if (option || purchaseCount>1 || required) {
+                  const total=naverTotal(text,purchaseCount);
+                  const linePrice=rowPrice(spin,option,purchaseCount,panel);
+                  price=total.present ? total.price : linePrice;
+                  if (linePrice && total.present && total.price!==linePrice) price=null;
+                }
                 if (option) {
                   const name=option.replace(/^\d+\s*[.)]\s*/u,'');
                   const inHeading=clean(title).replaceAll(' ','').includes(name.replaceAll(' ',''));
                   pieces=quantity(option) ?? (inHeading || /^(?:기본|단일)(?:상품|옵션)?$/u.test(name) ? pieces : null);
                 }
               }
-              if (/옵션\s*선택\s*\(?필수|필수\s*옵션/u.test(text) && (!rows.length || !option))
-                return fail('네이버 상품에서 필수 옵션을 하나 선택한 뒤 확장 아이콘을 다시 눌러 주세요.');
+              if (wanted && !option) return fail('요청한 옵션이 선택된 것을 확인하지 못했습니다.','selection_unconfirmed');
             } else {
               const productId=cleanUrl.pathname.split('/').filter(Boolean).at(-1);
               const numbers=[...(document.body.innerText || '').matchAll(/쿠팡\s*상품번호\s*[:：]?\s*(\d+)\s*[-–]\s*(\d+)/gu)];
@@ -220,7 +292,7 @@ jobs:
               const count=text.match(/(?:^|\n)\s*총\s*수량\s*[:：]?\s*(\d+)\s*(?:개|매|장|병|캔|롤)(?:\s|$)/u);
               if (count) pieces=Number(count[1]);
             }
-            if (!price) return fail('이 옵션의 판매가를 한 가지로 확인할 수 없어요. 상품의 선택 옵션과 가격이 모두 표시된 뒤 다시 눌러 주세요.');
+            if (!price) return fail('이 옵션의 판매가를 한 가지로 확인할 수 없어요.',naver?'price_unavailable':undefined,option);
             if (pieces!==null) pieces*=purchaseCount;
             if (!Number.isSafeInteger(pieces) || pieces<1 || pieces>1e9) pieces=null;
             const suffix=(option?' · '+option.slice(0,110):'')+(purchaseCount>1?' · 구매수량 '+purchaseCount+'묶음':'');
@@ -245,7 +317,6 @@ jobs:
             'coupang-test': {url:'https://www.coupang.com/vp/products/6073914969?itemId=29200028920&vendorItemId=96120468942',option:''}
           };
           const today=()=>new Date(Date.now()+9*3600000).toISOString().slice(0,10);
-          const norm=s=>String(s||'').normalize('NFKC').replace(/^\s*\d+\s*[.)]\s*/u,'').replace(/\s+/gu,' ').trim();
           const key=()=>randomBytes(32).toString('hex');
           const hash=s=>createHash('sha256').update(s).digest('hex');
 
@@ -279,43 +350,22 @@ jobs:
             return output.merchant!=='coupang' || Boolean(output.params.itemId);
           }
 
-          // Restrict option interaction to the visible purchase panel and one required group.
-          function optionControl(stage, wanted) {
-            const clean=s=>String(s||'').normalize('NFKC').replace(/^\s*\d+\s*[.)]\s*/u,'')
-              .replace(/\s*\([+-]\s*[\d,]+\s*원\)\s*$/u,'').replace(/\s+/gu,' ').trim();
-            const vis=e=>e.checkVisibility?e.checkVisibility({visibilityProperty:true}):!!e.getClientRects().length;
-            let panel;
-            for(const heading of document.querySelectorAll('h3,h2,h1')) {
-              if(!vis(heading)||heading.closest('a,header,nav,footer,aside')) continue;
-              for(let p=heading.parentElement;p&&p!==document.body;p=p.parentElement) {
-                const t=p.innerText||'';
-                if(t.length>10500) break;
-                if(!/(?:장바구니|구매하기)/u.test(t)||!/[\d,]+\s*원/u.test(t)) continue;
-                if(!panel||panel.contains(p)) panel=p;
-                break;
+          function blockedPage(naver=false) {
+            const page=document.body?.innerText||'', text=page.slice(0,1200);
+            if (naver) {
+              const code=performance.getEntriesByType('navigation')[0]?.responseStatus;
+              if ([401,403,429].includes(code)) return {status:'blocked',http:code};
+              if (code>=500 && code<600) return {status:'page_unavailable',http:code};
+              if (/접속이?\s*(?:일시적으로\s*)?제한되었|쇼핑\s*서비스\s*접속이\s*일시적으로\s*제한/u.test(text))
+                return {status:'blocked'};
+              if (!/(?:구매하기|장바구니|바로\s*구매)/u.test(page)) {
+                const serviceError=/^(?:(?:네이버\s*)?(?:쇼핑\s*)?서비스\s*접속이\s*(?:원활하지\s*않습니다|불가합니다)|일시적으로\s*서비스를\s*이용할\s*수\s*없습니다)[.!]?$/u;
+                const headlines=[document.title,...text.split('\n').slice(0,10)];
+                if (headlines.some(line=>serviceError.test(line.trim()))) return {status:'page_unavailable'};
               }
             }
-            if(!panel) return null;
-            if(stage==='open') {
-              const required=[...panel.querySelectorAll('[aria-haspopup="listbox"]')].filter(el=>{
-                if(!vis(el)||el.getAttribute('aria-disabled')==='true') return false;
-                for(let p=el.parentElement;p&&p!==panel;p=p.parentElement) {
-                  const t=p.innerText||'';
-                  if(/추가\s*옵션/u.test(t)||t.length>800) return false;
-                  if(/옵션\s*선택\s*\(?필수|필수\s*옵션/u.test(t)) return true;
-                }
-                return false;
-              });
-              return required.length===1?required[0]:null;
-            }
-            const options=[...panel.querySelectorAll('[role="listbox"] [role="option"]')]
-              .filter(el=>vis(el)&&el.getAttribute('aria-disabled')!=='true'&&!/품절/u.test(el.innerText));
-            const match=options.filter(el=>clean(el.innerText)===clean(wanted));
-            return match.length===1?match[0]:null;
-          }
-          function blockedPage() {
-            const text=(document.body?.innerText||'').slice(0,1200);
-            return /Access Denied|Access Forbidden|접근이? (?:거부|차단)|접근 권한이 없|자동화된? 접근|비정상적인 (?:요청|접근)|로봇이 아닙니다|보안 확인을 완료|verify you are human|too many requests/i.test(document.title+'\n'+text);
+            return /Access Denied|Access Forbidden|접근이? (?:거부|차단)|접근 권한이 없|자동화된? 접근|비정상적인 (?:요청|접근)|로봇이 아닙니다|보안 확인을 완료|verify you are human|too many requests/i.test(document.title+'\n'+text)
+              ? {status:'blocked'} : null;
           }
           async function startBrowser() {
             const dir=process.env.CHROMEWEBDRIVER;
@@ -328,7 +378,11 @@ jobs:
               const resp=await fetch('http://127.0.0.1:9515'+path,{method,signal:AbortSignal.timeout(32000),
                 headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
               const {value}=await resp.json();
-              if(!resp.ok || value?.error) throw Error('Chrome에서 이 요청을 완료하지 못했습니다.');
+              if(!resp.ok || value?.error) {
+                const err=Error('Chrome에서 이 요청을 완료하지 못했습니다.');
+                err.driverCode=value?.error;
+                throw err;
+              }
               return value;
             }
             async function close(){
@@ -346,41 +400,60 @@ jobs:
                 'goog:chromeOptions':{args:['--headless','--window-size=1440,1100','--lang=ko-KR']}}}})).sessionId;
               const send=(path,body)=>cmd('POST','/session/'+id+path,body);
               await send('/timeouts',{pageLoad:24000,script:10000,implicit:0});
-              const run=(fn,...args)=>send('/execute/sync',{script:'return ('+fn.toString()+')(...arguments);',args});
+              const run=(fn,...args)=>send('/execute/sync',{
+                script:(fn===readProduct ? matchesOption.toString()+'\n' : '')+'return ('+fn.toString()+')(...arguments);',args
+              });
               async function click(control) {
                 const element=control?.['element-6066-11e4-a52e-4f735466cecf'];
                 if(!element) return false;
-                await send('/element/'+encodeURIComponent(element)+'/click',{});
-                return true;
+                try {
+                  await send('/element/'+encodeURIComponent(element)+'/click',{});
+                  return true;
+                } catch(err) {
+                  if (['stale element reference','element click intercepted','element not interactable','no such element'].includes(err.driverCode)) return false;
+                  throw err;
+                }
               }
               return {close,read:async (raw,option='')=>{
                 const target=identify(raw);
                 if(!target) return {status:'unsupported'};
                 await send('/url',{url:target.url});
-                let current,source;
-                for(let i=0;i<15;i++) {
-                  if(await run(blockedPage)) return {status:'blocked'};
-                  source=identify(await cmd('GET','/session/'+id+'/url'));
-                  if(sameOffer(target,source)) {
-                    current=await run(readProduct);
-                    if(current?.kind==='offer' || current?.message?.includes('필수 옵션')) break;
-                  }
-                  await sleep(550);
+                const naver=target.merchant==='naver';
+                async function observe(action='') {
+                  const stop=await run(blockedPage,naver);
+                  if (stop) return {kind:'stop',...stop};
+                  const source=identify(await cmd('GET','/session/'+id+'/url'));
+                  if (!sameOffer(target,source)) return {kind:'message',status:'identity'};
+                  return run(readProduct,action,option);
                 }
-                if(!sameOffer(target,source)) return {status:'identity'};
-                if(option && target.merchant==='naver' && !(current?.kind==='offer'&&norm(current.option)===norm(option))) {
-                  if(!await click(await run(optionControl,'open',option))) return {status:'option'};
-                  let choice;
-                  for(let i=0;i<8&&!choice;i++){choice=await run(optionControl,'select',option); if(!choice) await sleep(220);}
-                  if(!await click(choice)) return {status:'option'};
-                  for(let i=0;i<12;i++){
-                    current=await run(readProduct);
-                    if(current?.kind==='offer'&&norm(current.option)===norm(option)) break;
-                    await sleep(300);
+                async function waitFor(action,attempts,delay,ready) {
+                  let view;
+                  for (let i=0;i<attempts;i++) {
+                    view=await observe(action);
+                    if (view?.kind==='stop' || ready(view)) break;
+                    if (i+1<attempts) await sleep(delay);
+                  }
+                  return view;
+                }
+                const finished=view=>view?.kind==='offer' || view?.status==='sold_out';
+                let current=await waitFor('',20,550,view=>finished(view) || view?.status==='selection_required');
+                if (naver && option && current?.status==='selection_required') {
+                  current=await waitFor('menu',8,300,view=>finished(view) || view?.kind==='menu');
+                  if (current?.kind==='menu') {
+                    if (!current.expanded && !await click(current.control)) return await run(blockedPage,naver) || {status:'menu_click_failed'};
+                    current=await waitFor('choice',12,300,view=>finished(view) || view?.kind==='choice');
+                    if (current?.kind==='choice') {
+                      if (!await click(current.control)) return await run(blockedPage,naver) || {status:'option_click_failed'};
+                      current=await waitFor('',16,350,finished);
+                      if (current?.status==='selection_required') return {status:'selection_unconfirmed'};
+                    }
                   }
                 }
-                if(current?.kind!=='offer') return {status:current?.message?.includes('옵션')?'option':'unavailable'};
-                if(!sameOffer(target,identify(current.url)) || option && norm(option)!==norm(current.option)) return {status:'identity'};
+                if (current?.kind==='stop') return {status:current.status,http:current.http};
+                if (naver && option && current?.option && !matchesOption(current.option,option))
+                  return {status:'selection_unconfirmed'};
+                if (current?.kind!=='offer') return {status:current?.status || (current?.message?.includes('옵션')?'option':'unavailable')};
+                if(!sameOffer(target,identify(current.url)) || option && !matchesOption(current.option,option)) return {status:'identity'};
                 return {status:'ok',...current};
               }};
             } catch (err) {await close(); throw err;}
@@ -442,7 +515,7 @@ jobs:
                 try {quote=await read(row.url,option);} catch {errors++; continue;}
                 if(quote.status==='blocked'){hostsBlocked.add(target.merchant);seen.add(stamp);blocked++;continue;}
                 if(quote.status!=='ok'||!sameOffer(target,identify(quote.url))||
-                   option && norm(option)!==norm(quote.option) || !Number.isSafeInteger(quote.price) || quote.price<=0) {
+                   option && !matchesOption(quote.option,option) || !Number.isSafeInteger(quote.price) || quote.price<=0) {
                   seen.add(stamp);unknown++;continue;
                 }
                 const fields=['price','pieces','shipping'];
@@ -478,8 +551,21 @@ jobs:
                 browser=await startBrowser();
                 const {url,option}=examples[mode];
                 const q=await browser.read(url,option);
-                const statuses={blocked:'상품 페이지가 접근을 거부했습니다.',identity:'요청한 상품·옵션 번호를 확인하지 못했습니다.',option:'요청한 옵션 또는 판매가를 확인하지 못했습니다.',unavailable:'상품 상세·판매가가 표시되지 않았습니다.',unsupported:'지원하는 상품 주소를 확인하지 못했습니다.'};
-                if(q.status!=='ok'){summary('**조회 불가** · '+(statuses[q.status]||'응답을 확인하지 못했습니다.'));return;}
+                const statuses={
+                  blocked:'상품 페이지가 접근을 거부했습니다.', page_unavailable:'상품 페이지가 서비스 오류를 표시했습니다.',
+                  panel_missing:'상품명과 구매 영역이 함께 표시되지 않았습니다.',
+                  selection_required:'필수 옵션을 선택해야 합니다.', menu_missing:'필수 옵션 메뉴를 하나로 확인하지 못했습니다.',
+                  menu_click_failed:'필수 옵션 메뉴를 열지 못했습니다.', option_click_failed:'목록에 있는 요청 옵션을 선택하지 못했습니다.',
+                  list_missing:'필수 옵션 목록이 표시되지 않았습니다.', option_missing:'목록에서 요청한 이름의 구매 가능한 옵션을 하나로 확인하지 못했습니다.',
+                  selection_unconfirmed:'요청한 옵션 하나가 수량 1개로 선택되었는지 확인하지 못했습니다.',
+                  price_unavailable:'판매가를 한 가지로 확인하지 못했습니다.', sold_out:'품절 또는 판매 종료로 표시됩니다.',
+                  identity:'요청한 상품·옵션 번호를 확인하지 못했습니다.',option:'요청한 옵션 또는 판매가를 확인하지 못했습니다.',
+                  unavailable:'상품 상세·판매가가 표시되지 않았습니다.',unsupported:'지원하는 상품 주소를 확인하지 못했습니다.'
+                };
+                if(q.status!=='ok'){
+                  summary('**조회 불가** · '+(statuses[q.status]||'응답을 확인하지 못했습니다.')+(q.http?' (HTTP '+q.http+')':''));
+                  return;
+                }
                 const unit=q.pieces && q.shipping!=null ? ((q.price+q.shipping)/q.pieces).toLocaleString('ko-KR',{maximumFractionDigits:2})+'원':'미확인';
                 summary('**조회 성공** · '+(mode==='naver-test'?'네이버 표준형':'쿠팡 지정 옵션')+' · 판매가 '+q.price.toLocaleString('ko-KR')+'원 · 수량 '+(q.pieces??'미확인')+' · 배송비 '+(q.shipping==null?'미확인':q.shipping+'원')+' · 단가 '+unit);
                 return;
